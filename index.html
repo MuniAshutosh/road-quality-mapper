@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Road Quality Mapper</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        :root { --accent: #00e676; --bg: #121212; --card: #1e1e1e; --text: #eeeeee; }
+        body { font-family: 'Segoe UI', sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 10px; }
+        .container { max-width: 900px; margin: auto; }
+        .card { background: var(--card); padding: 15px; border-radius: 12px; margin-bottom: 10px; border: 1px solid #333; }
+        #map { height: 250px; width: 100%; border-radius: 8px; margin-bottom: 10px; z-index: 1; }
+        #chart-wrapper { height: 180px; width: 100%; }
+        
+        .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 15px 0; }
+        .stat-box { background: #252525; padding: 10px; border-radius: 8px; text-align: center; }
+        .value { display: block; font-size: 18px; font-weight: bold; color: var(--accent); }
+        .label { font-size: 9px; color: #888; text-transform: uppercase; }
+        
+        .summary-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 10px 0; background: #333; }
+        .bar-smooth { background: #00e676; }
+        .bar-uneven { background: #ffd740; }
+        .bar-rough { background: #ff5252; }
+
+        input[type="text"] {
+            width: 100%; padding: 12px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #444;
+            background: #252525; color: white; box-sizing: border-box;
+        }
+
+        button { width: 100%; padding: 12px; border-radius: 8px; border: none; font-weight: bold; cursor: pointer; margin-bottom: 8px; }
+        .btn-start { background: var(--accent); color: #000; }
+        .btn-secondary { background: #333; color: #fff; }
+        .btn-danger { background: #cf6679; color: white; }
+        #fileInput { display: none; }
+        .save-indicator { font-size: 10px; text-align: right; color: #555; margin-top: -5px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div id="map"></div>
+
+    <div class="card">
+        <input type="text" id="tripName" placeholder="Trip Name (e.g. My Route)">
+        <div class="label">Trip Quality Composition</div>
+        <div class="summary-bar">
+            <div id="barSmooth" class="bar-smooth" style="width: 0%"></div>
+            <div id="barUneven" class="bar-uneven" style="width: 0%"></div>
+            <div id="barRough" class="bar-rough" style="width: 0%"></div>
+        </div>
+        
+        <div class="stats-grid">
+            <div class="stat-box"><span class="label">Trip Score</span><span id="tripScore" class="value">--</span></div>
+            <div class="stat-box"><span class="label">Avg Roughness</span><span id="avgRough" class="value">0.00</span></div>
+            <div class="stat-box"><span class="label">Speed km/h</span><span id="speedVal" class="value">0</span></div>
+        </div>
+        <div id="saveMsg" class="save-indicator">Ready</div>
+    </div>
+
+    <div class="card">
+        <div id="chart-wrapper"><canvas id="vibrationChart"></canvas></div>
+    </div>
+
+    <div class="card">
+        <button id="mainBtn" class="btn-start">START TRACKING</button>
+        <div style="display:flex; gap:10px;">
+            <button id="exportBtn" class="btn-secondary">EXPORT</button>
+            <button id="importBtn" class="btn-secondary">IMPORT</button>
+        </div>
+        <button id="clearBtn" class="btn-danger">CLEAR DATA</button>
+        <input type="file" id="fileInput" accept=".csv">
+    </div>
+</div>
+
+<script>
+class KalmanFilter {
+    constructor(q = 0.001, r = 0.5) { this.q = q; this.r = r; this.x = 0; this.p = 1; }
+    update(m) {
+        this.p += this.q;
+        let k = this.p / (this.p + this.r);
+        this.x += k * (m - this.x);
+        this.p *= (1 - k);
+        return this.x;
+    }
+}
+
+let isRecording = false;
+let logData = [];
+const kalman = new KalmanFilter();
+let chart, map;
+let counts = { smooth: 0, uneven: 0, rough: 0 };
+let autoSaveTimer;
+
+// --- INITIALIZATION ---
+map = L.map('map').setView([0, 0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+const ctx = document.getElementById('vibrationChart').getContext('2d');
+chart = new Chart(ctx, {
+    type: 'line',
+    data: { labels: [], datasets: [{ label: 'Vibration', data: [], borderColor: '#00e676', pointRadius: 0, fill: true, backgroundColor: 'rgba(0, 230, 118, 0.1)' }] },
+    options: { responsive: true, maintainAspectRatio: false, scales: { y: { min: 0, max: 8 }, x: { display: false } }, animation: false }
+});
+
+// --- PERSISTENCE LOGIC ---
+function saveToLocal() {
+    const data = {
+        logData,
+        counts,
+        tripName: document.getElementById('tripName').value
+    };
+    localStorage.setItem('road_survey_cache', JSON.stringify(data));
+    document.getElementById('saveMsg').innerText = "Auto-saved: " + new Date().toLocaleTimeString();
+}
+
+function loadFromLocal() {
+    const cached = localStorage.getItem('road_survey_cache');
+    if (cached) {
+        const data = JSON.parse(cached);
+        logData = data.logData || [];
+        counts = data.counts || { smooth: 0, uneven: 0, rough: 0 };
+        document.getElementById('tripName').value = data.tripName || "";
+        
+        // Re-visualize markers
+        const pts = [];
+        logData.forEach(d => {
+            const color = d.v > 3.5 ? "#ff5252" : (d.v > 1.5 ? "#ffd740" : "#00e676");
+            L.circleMarker([d.lat, d.lng], { radius: 2, color: color, stroke: false, fillOpacity: 0.6 }).addTo(map);
+            pts.push([d.lat, d.lng]);
+        });
+        if (pts.length) map.fitBounds(L.polyline(pts).getBounds());
+        updateSummaryUI();
+    }
+}
+
+// Load on start
+loadFromLocal();
+
+// --- TRACKING ---
+function startTracking() {
+    isRecording = true;
+    document.getElementById('mainBtn').innerText = "STOP RECORDING";
+    document.getElementById('mainBtn').style.background = "#ff9800";
+    document.getElementById('tripName').disabled = true;
+
+    if ('LinearAccelerationSensor' in window) {
+        const sensor = new LinearAccelerationSensor({ frequency: 40 });
+        sensor.addEventListener('reading', () => {
+            let mag = Math.sqrt(sensor.x**2 + sensor.y**2 + sensor.z**2);
+            let filtered = kalman.update(mag);
+            updateLogic(filtered);
+        });
+        sensor.start();
+    }
+
+    navigator.geolocation.watchPosition((pos) => {
+        window.lastCoords = [pos.coords.latitude, pos.coords.longitude, (pos.coords.speed || 0) * 3.6];
+        map.setView([pos.coords.latitude, pos.coords.longitude], 16);
+        document.getElementById('speedVal').innerText = window.lastCoords[2].toFixed(0);
+    }, null, { enableHighAccuracy: true });
+
+    autoSaveTimer = setInterval(saveToLocal, 5000); // Save every 5 sec
+}
+
+function updateLogic(val) {
+    if (val < 1.5) counts.smooth++;
+    else if (val < 3.5) counts.uneven++;
+    else counts.rough++;
+
+    updateSummaryUI();
+
+    chart.data.labels.push("");
+    chart.data.datasets[0].data.push(val);
+    if (chart.data.labels.length > 50) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+    chart.update();
+
+    if (window.lastCoords) {
+        const [lat, lng, spd] = window.lastCoords;
+        logData.push({ t: new Date().toISOString(), v: val.toFixed(3), lat, lng, s: spd });
+        const color = val > 3.5 ? "#ff5252" : (val > 1.5 ? "#ffd740" : "#00e676");
+        L.circleMarker([lat, lng], { radius: 2, color: color, stroke: false, fillOpacity: 0.6 }).addTo(map);
+    }
+}
+
+function updateSummaryUI() {
+    const total = counts.smooth + counts.uneven + counts.rough;
+    if (total === 0) return;
+    document.getElementById('barSmooth').style.width = (counts.smooth / total * 100) + "%";
+    document.getElementById('barUneven').style.width = (counts.uneven / total * 100) + "%";
+    document.getElementById('barRough').style.width = (counts.rough / total * 100) + "%";
+    document.getElementById('tripScore').innerText = (((counts.smooth * 100) + (counts.uneven * 50)) / total).toFixed(0);
+    const avg = logData.reduce((acc, cur) => acc + parseFloat(cur.v), 0) / (logData.length || 1);
+    document.getElementById('avgRough').innerText = avg.toFixed(2);
+}
+
+// --- CONTROLS ---
+document.getElementById('mainBtn').onclick = () => {
+    if (!isRecording) startTracking();
+    else {
+        isRecording = false;
+        clearInterval(autoSaveTimer);
+        saveToLocal();
+        document.getElementById('mainBtn').innerText = "START TRACKING";
+        document.getElementById('mainBtn').style.background = "var(--accent)";
+        document.getElementById('tripName').disabled = false;
+    }
+};
+
+document.getElementById('clearBtn').onclick = () => {
+    if (confirm("Clear all trip data?")) {
+        localStorage.removeItem('road_survey_cache');
+        location.reload();
+    }
+};
+
+document.getElementById('exportBtn').onclick = () => {
+    let name = (document.getElementById('tripName').value || "trip").replace(/[^a-z0-9]/gi, '_');
+    let csv = "timestamp,roughness,lat,lng,speed\n" + logData.map(d => `${d.t},${d.v},${d.lat},${d.lng},${d.s}`).join("\n");
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `${name}.csv`;
+    a.click();
+};
+
+document.getElementById('importBtn').onclick = () => document.getElementById('fileInput').click();
+document.getElementById('fileInput').onchange = (e) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+        const lines = event.target.result.split('\n').slice(1);
+        counts = { smooth: 0, uneven: 0, rough: 0 };
+        logData = [];
+        lines.forEach(line => {
+            const p = line.split(',');
+            if (p.length > 3) {
+                const v = parseFloat(p[1]);
+                logData.push({ v: v, lat: parseFloat(p[2]), lng: parseFloat(p[3]) });
+                if (v < 1.5) counts.smooth++; else if (v < 3.5) counts.uneven++; else counts.rough++;
+            }
+        });
+        saveToLocal();
+        location.reload(); // Refresh to rebuild map/stats from the new cache
+    };
+    reader.readAsText(e.target.files[0]);
+};
+</script>
+</body>
+</html>
